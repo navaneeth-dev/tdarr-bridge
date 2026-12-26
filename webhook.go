@@ -7,11 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+
+	"github.com/navaneeth-dev/tdarr-bridge/internal/events"
 )
 
 const maxEventBytes = 4 << 20
 
-func routes(cfg config, enqueue func(map[string][]string) error) http.Handler {
+func routes(cfg config, enqueue func(events.Changes) error) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")

@@ -18,6 +18,7 @@ type config struct {
 	passwordHash [sha256.Size]byte
 	mapper       *events.Mapper
 	scanURL      string
+	crudURL      string
 	apiKey       string
 }
 
@@ -39,6 +40,7 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("TDARR_URL must be an HTTP(S) base URL without credentials, query or fragment")
 	}
 	cfg.scanURL = base.JoinPath("api/v2/scan-files").String()
+	cfg.crudURL = base.JoinPath("api/v2/cruddb").String()
 
 	var mappings []events.Mapping
 	if err := json.Unmarshal([]byte(os.Getenv("MAPPINGS_JSON")), &mappings); err != nil {

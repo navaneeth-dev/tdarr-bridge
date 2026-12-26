@@ -4,6 +4,7 @@ A lightweight Go rewrite of [tdarr_inform](https://github.com/deathbybandaid/tda
 
 - **Use case:** When Sonarr or Radarr imports, upgrades, renames, or deletes a file, the bridge tells Tdarr which paths changed.
 - **Goal:** Scan only those paths instead of waiting for a full library scan.
+- **Old paths:** The bridge removes only the old Tdarr database entry, then rescans that path in case a file has returned. It never deletes media.
 - **If Tdarr is offline:** The bridge saves pending scans and retries automatically.
 
 ## Run it
@@ -23,7 +24,7 @@ Choose **one**:
 
 ```sh
 CGO_ENABLED=0 WEBHOOK_PASSWORD_FILE="$PWD/webhook-password" STATE_DIR="$PWD/state" \
-  nix shell nixpkgs#go_1_26 -c go run github.com/navaneeth-dev/tdarr-bridge@v1.0.0
+  nix shell nixpkgs#go_1_26 -c go run github.com/navaneeth-dev/tdarr-bridge@latest
 ```
 
 ### Docker (Linux)

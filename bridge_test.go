@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -62,11 +63,23 @@ func request(t *testing.T, method, url, body string, want int) {
 	}
 }
 
-func fakeTdarr(t *testing.T, key string, unavailable *atomic.Bool) <-chan []byte {
+type tdarrCall struct {
+	endpoint string
+	body     []byte
+}
+
+type receiver struct {
+	calls      chan tdarrCall
+	failForget atomic.Bool
+	failScan   atomic.Bool
+}
+
+func fakeTdarr(t *testing.T, key string) *receiver {
 	t.Helper()
-	calls := make(chan []byte, 8)
+	fake := &receiver{calls: make(chan tdarrCall, 8)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.RequestURI() != "/prefix/api/v2/scan-files" || r.Header.Get("Content-Type") != "application/json" {
+		endpoint := r.URL.RequestURI()
+		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected Tdarr request: %s %s, type %q", r.Method, r.URL, r.Header.Get("Content-Type"))
 		}
 		if r.Header.Get("x-api-key") != key || (key == "" && r.Header.Values("x-api-key") != nil) || r.Header.Get("Authorization") != "" {
@@ -77,13 +90,23 @@ func fakeTdarr(t *testing.T, key string, unavailable *atomic.Bool) <-chan []byte
 			t.Error(err)
 			return
 		}
-		if unavailable.Load() {
+		var fail bool
+		switch endpoint {
+		case "/prefix/api/v2/cruddb":
+			fail = fake.failForget.Load()
+		case "/prefix/api/v2/scan-files":
+			fail = fake.failScan.Load()
+		default:
+			t.Errorf("unexpected endpoint: %s", endpoint)
+		}
+		if fail {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
+			// Tdarr returns an empty HTTP 200 after removeOne.
 			w.WriteHeader(http.StatusOK)
 		}
 		select {
-		case calls <- body:
+		case fake.calls <- tdarrCall{endpoint, body}:
 		default:
 			t.Error("unexpected burst of Tdarr requests")
 		}
@@ -93,34 +116,54 @@ func fakeTdarr(t *testing.T, key string, unavailable *atomic.Bool) <-chan []byte
 	if key != "" {
 		t.Setenv("TDARR_API_KEY_FILE", credentialFile(t, key+"\n"))
 	}
-	return calls
+	return fake
 }
 
-func expectScan(t *testing.T, calls <-chan []byte, library string, paths ...string) {
+func (f *receiver) next(t *testing.T, endpoint string) []byte {
 	t.Helper()
 	select {
-	case body := <-calls:
-		var payload map[string]map[string]map[string]json.RawMessage
-		if err := json.Unmarshal(body, &payload); err != nil {
-			t.Fatal(err)
+	case call := <-f.calls:
+		if call.endpoint != "/prefix/api/v2/"+endpoint {
+			t.Fatalf("got %s: %s, want %s", call.endpoint, call.body, endpoint)
 		}
-		scan := payload["data"]["scanConfig"]
-		var got []string
-		if err := json.Unmarshal(scan["arrayOrPath"], &got); err != nil {
-			t.Fatalf("invalid scan %s: %v", body, err)
-		}
-		slices.Sort(got)
-		slices.Sort(paths)
-		if len(scan) != 3 || string(scan["dbID"]) != `"`+library+`"` || string(scan["mode"]) != `"scanFolderWatcher"` || !slices.Equal(got, paths) {
-			t.Fatalf("got %s, want %s: %v", body, library, paths)
-		}
+		return call.body
 	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for scan of %v", paths)
+		t.Fatalf("timed out waiting for %s", endpoint)
+		return nil
+	}
+}
+
+func (f *receiver) expectForget(t *testing.T, path string) {
+	t.Helper()
+	body := f.next(t, "cruddb")
+	want := map[string]map[string]string{"data": {"collection": "FileJSONDB", "mode": "removeOne", "docID": path}}
+	var got map[string]map[string]string
+	if err := json.Unmarshal(body, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %s, want removal of only %s", body, path)
+	}
+}
+
+func (f *receiver) expectScan(t *testing.T, library string, paths ...string) {
+	t.Helper()
+	body := f.next(t, "scan-files")
+	var payload map[string]map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	scan := payload["data"]["scanConfig"]
+	var got []string
+	if err := json.Unmarshal(scan["arrayOrPath"], &got); err != nil {
+		t.Fatalf("invalid scan %s: %v", body, err)
+	}
+	slices.Sort(got)
+	slices.Sort(paths)
+	if len(scan) != 3 || string(scan["dbID"]) != `"`+library+`"` || string(scan["mode"]) != `"scanFolderWatcher"` || !slices.Equal(got, paths) {
+		t.Fatalf("got %s, want %s: %v", body, library, paths)
 	}
 }
 
 func TestBridgeConnectEvents(t *testing.T) {
-	calls := fakeTdarr(t, "example-key", new(atomic.Bool))
+	fake := fakeTdarr(t, "example-key")
 	base, _ := startBridge(t)
 	request(t, "GET", base+"/healthz", "", 200)
 	url := base + "/api/events"
@@ -132,34 +175,50 @@ func TestBridgeConnectEvents(t *testing.T) {
 		"movieFile":{"path":"/incoming/movies/Film/new.mkv","sourcePath":"/incoming/movies/unwanted.mkv"},
 		"deletedFiles":[{"path":"/incoming/movies/Film/old.mkv"},{"path":"/incoming/movies/Film/old.mkv"}]
 	}`, 202)
-	expectScan(t, calls, "movies", "/media/movies/Film/old.mkv", "/media/movies/Film/new.mkv")
+	fake.expectForget(t, "/media/movies/Film/old.mkv")
+	fake.expectScan(t, "movies", "/media/movies/Film/old.mkv", "/media/movies/Film/new.mkv")
 	request(t, "POST", url, `{
 		"eventType":"Download","series":{"path":"/incoming/tv/Show"},
 		"episodeFiles":[{"path":"/incoming/tv/Show/1.mkv"},{"relativePath":"2.mkv"}]
 	}`, 202)
-	expectScan(t, calls, "shows", "/media/tv/Show/1.mkv", "/media/tv/Show/2.mkv")
+	fake.expectScan(t, "shows", "/media/tv/Show/1.mkv", "/media/tv/Show/2.mkv")
 	request(t, "POST", url, `{"eventType":"Rename","renamedEpisodeFiles":[
-		{"previousPath":"/incoming/tv/Show/1.mkv","path":"/incoming/tv/Show/first.mkv"}
+		{"previousPath":"/incoming/tv/Show/3.mkv","path":"/incoming/tv/Show/third.mkv"}
 	]}`, 202)
-	expectScan(t, calls, "shows", "/media/tv/Show/1.mkv", "/media/tv/Show/first.mkv")
+	fake.expectForget(t, "/media/tv/Show/3.mkv")
+	fake.expectScan(t, "shows", "/media/tv/Show/3.mkv", "/media/tv/Show/third.mkv")
+	request(t, "POST", url, `{
+		"eventType":"Download","isUpgrade":true,"movieFile":{"path":"/incoming/movies/Reused.mkv"},
+		"deletedFiles":[{"path":"/incoming/movies/Reused.mkv"}]
+	}`, 202)
+	fake.expectScan(t, "movies", "/media/movies/Reused.mkv")
 }
 
 func TestOutageAcrossRestart(t *testing.T) {
-	var outage atomic.Bool
-	outage.Store(true)
-	calls := fakeTdarr(t, "", &outage)
+	fake := fakeTdarr(t, "")
+	fake.failForget.Store(true)
 	base, stop := startBridge(t)
 	request(t, "POST", base+"/api/events", `{
 		"eventType":"MovieFileDelete","movieFile":{"path":"/incoming/movies/Film.mkv"}
 	}`, 202)
-	expectScan(t, calls, "movies", "/media/movies/Film.mkv")
+	const path = "/media/movies/Film.mkv"
+	fake.expectForget(t, path)
 	stop()
 
-	base, _ = startBridge(t)
+	// The missed cleanup must survive restart and retry until Tdarr accepts it.
+	base, stop = startBridge(t)
 	request(t, "GET", base+"/healthz", "", 200)
-	expectScan(t, calls, "movies", "/media/movies/Film.mkv")
-	outage.Store(false)
-	expectScan(t, calls, "movies", "/media/movies/Film.mkv")
+	fake.expectForget(t, path)
+	fake.failScan.Store(true)
+	fake.failForget.Store(false)
+	fake.expectForget(t, path)
+	fake.expectScan(t, "movies", path)
+	stop()
+
+	// Once removeOne succeeds, replay only the rescan, never the removal.
+	fake.failScan.Store(false)
+	startBridge(t)
+	fake.expectScan(t, "movies", path)
 }
 
 func TestTdarrTimeout(t *testing.T) {

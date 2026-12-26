@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 )
@@ -23,9 +25,49 @@ func (s *schedule) retry() {
 	s.due = time.Now().Add(s.backoff)
 }
 
+func (q *Queue) cleanup(ctx context.Context, b *batch, forget func(context.Context, string) error) error {
+	for _, path := range b.removed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		removed, err := q.stillRemoved(b, path)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			continue
+		}
+		if err := forget(ctx, path); err != nil {
+			return fmt.Errorf("forget Tdarr record: %w", err)
+		}
+		// A delayed delete may refer to a path already reused by a new file.
+		// Always target it again, even if another cleanup in this batch fails.
+		b.paths = append(b.paths, path)
+		if err := q.markForScan(b, path); err != nil {
+			return fmt.Errorf("persist follow-up scan: %w", err)
+		}
+	}
+	return nil
+}
+
+func (q *Queue) scan(ctx context.Context, b batch, send func(context.Context, string, []string) error) (bool, error) {
+	if len(b.paths) == 0 {
+		return true, nil
+	}
+	if err := send(ctx, b.library, b.paths); err != nil {
+		return false, fmt.Errorf("scan files: %w", err)
+	}
+	more, err := q.acknowledge(b)
+	if err != nil {
+		return false, fmt.Errorf("acknowledge scans: %w", err)
+	}
+	slog.Info("Scans delivered", "library", b.library, "count", len(b.paths))
+	return more, nil
+}
+
 // Run delivers one library at a time until ctx is canceled. Only timing and
 // cursor hints live in memory; all unacknowledged work survives a restart.
-func (q *Queue) Run(ctx context.Context, send func(context.Context, string, []string) error) {
+func (q *Queue) Run(ctx context.Context, forget func(context.Context, string) error, send func(context.Context, string, []string) error) {
 	pending := make(map[string]*schedule)
 	for ctx.Err() == nil {
 		b, due, err := q.next(pending)
@@ -33,7 +75,8 @@ func (q *Queue) Run(ctx context.Context, send func(context.Context, string, []st
 			slog.Error("Unable to read delivery queue", "retry_in", time.Second, "error", err)
 			due = time.Now().Add(time.Second)
 		}
-		if len(b.paths) == 0 {
+		count := len(b.paths) + len(b.removed)
+		if count == 0 {
 			var alarm <-chan time.Time
 			if !due.IsZero() {
 				alarm = time.After(time.Until(due))
@@ -48,25 +91,23 @@ func (q *Queue) Run(ctx context.Context, send func(context.Context, string, []st
 		}
 
 		s := pending[b.library]
-		if err := send(ctx, b.library, b.paths); err != nil {
+		cleanupErr := q.cleanup(ctx, &b, forget)
+		if ctx.Err() != nil {
+			return
+		}
+		// A failed cleanup must not prevent delivery of fresh imports.
+		more, scanErr := q.scan(ctx, b, send)
+		if err := errors.Join(cleanupErr, scanErr); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			s.retry()
-			slog.Warn("Scan delivery failed", "library", b.library, "count", len(b.paths), "retry_in", s.backoff, "error", err)
+			slog.Warn("Delivery failed", "library", b.library, "retry_in", s.backoff, "error", err)
 			continue
 		}
-		more, err := q.acknowledge(b)
-		if err != nil {
-			s.retry()
-			slog.Error("Unable to acknowledge delivered scans", "library", b.library, "count", len(b.paths), "retry_in", s.backoff, "error", err)
-			continue
-		}
-		slog.Info("Scans delivered", "library", b.library, "count", len(b.paths))
-		if more && len(b.paths) == batchSize {
-			// Continue a backlog past the last sent key so hot paths at the
-			// front of the bucket cannot crowd out older pending work.
-			*s = schedule{due: time.Now(), after: b.paths[len(b.paths)-1]}
+		if more && count == batchSize {
+			// Continue past the last key so hot paths cannot crowd out older work.
+			*s = schedule{due: time.Now(), after: b.last}
 		} else {
 			delete(pending, b.library)
 		}

@@ -63,7 +63,8 @@ func serve(ctx context.Context, listener net.Listener, cfg config) (err error) {
 		cancel()
 	}()
 	slog.Info("bridge listening", "address", listener.Addr())
-	q.Run(ctx, newTdarr(cfg).scan)
+	client := newTdarr(cfg)
+	q.Run(ctx, client.forget, client.scan)
 
 	// Let in-flight webhooks commit before closing the queue. Unsent work stays on disk.
 	shutdown, stop := context.WithTimeout(context.Background(), 15*time.Second)

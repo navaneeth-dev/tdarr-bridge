@@ -49,9 +49,20 @@ func (d *deletedFiles) UnmarshalJSON(data []byte) error {
 
 var errInvalid = errors.New("invalid Connect webhook")
 
+type Action uint8
+
+const (
+	Scan Action = iota
+	Forget
+)
+
+// Changes groups exact target paths by library. A replacement can reuse a
+// deleted file's path; in that case only the fresh scan is safe.
+type Changes map[string]map[string]Action
+
 // Translate returns only explicit library file paths, never titles' folders,
 // download-client source paths, recycle bin paths or common import directories.
-func (m *Mapper) Translate(payload []byte) (map[string][]string, error) {
+func (m *Mapper) Translate(payload []byte) (Changes, error) {
 	var header struct {
 		EventType string `json:"eventType"`
 	}
@@ -60,13 +71,14 @@ func (m *Mapper) Translate(payload []byte) (map[string][]string, error) {
 	}
 
 	var episodes, movies bool
+	action := Scan
 	switch header.EventType {
 	case "Download", "Upgrade", "Rename":
 		episodes, movies = true, true
 	case "SeriesDelete", "EpisodeFileDelete":
-		episodes = true
+		episodes, action = true, Forget
 	case "MovieDelete", "MovieFileDelete":
-		movies = true
+		movies, action = true, Forget
 	default:
 		// Test, Grab, and notifications unrelated to library file changes.
 		return nil, nil
@@ -82,39 +94,42 @@ func (m *Mapper) Translate(payload []byte) (map[string][]string, error) {
 	if len(e.EpisodeFiles)+len(e.MovieFiles)+len(e.RenamedEpisodeFiles)+len(e.RenamedMovieFiles)+len(e.DeletedFiles) > maxFiles {
 		return nil, errInvalid
 	}
-	type scan struct{ library, target string }
-	var result map[string][]string
-	seen := make(map[scan]bool)
-	add := func(p string) {
+	var result Changes
+	add := func(p string, op Action) {
 		if p == "" {
 			return
 		}
 		library, target := m.destination(p)
-		key := scan{library, target}
-		if library == "" || seen[key] {
+		if library == "" {
 			return
 		}
-		seen[key] = true
 		if result == nil {
-			result = make(map[string][]string)
+			result = make(Changes)
 		}
-		result[library] = append(result[library], target)
+		paths := result[library]
+		if paths == nil {
+			paths = make(map[string]Action)
+			result[library] = paths
+		}
+		if _, exists := paths[target]; !exists || op == Scan {
+			paths[target] = op
+		}
 	}
-	files := func(base string, items ...mediaFile) {
+	files := func(base string, op Action, items ...mediaFile) {
 		for _, f := range items {
-			add(filePath(base, f.Path, f.RelativePath))
+			add(filePath(base, f.Path, f.RelativePath), op)
 			if header.EventType == "Rename" {
-				add(filePath(base, f.PreviousPath, f.PreviousRelativePath))
+				add(filePath(base, f.PreviousPath, f.PreviousRelativePath), Forget)
 			}
 		}
 	}
 	var series, movie string
 	if episodes {
 		series = absolute(e.Series.Path)
-		files(series, e.EpisodeFile)
-		files(series, e.EpisodeFiles...)
+		files(series, action, e.EpisodeFile)
+		files(series, action, e.EpisodeFiles...)
 		if header.EventType == "Rename" {
-			files(series, e.RenamedEpisodeFiles...)
+			files(series, action, e.RenamedEpisodeFiles...)
 		}
 	}
 	if movies {
@@ -122,10 +137,10 @@ func (m *Mapper) Translate(payload []byte) (map[string][]string, error) {
 		if len(e.MovieFiles) == 0 && len(e.RenamedMovieFiles) == 0 {
 			e.MovieFile.Path = cmp.Or(e.MovieFile.Path, e.Movie.FilePath)
 		}
-		files(movie, e.MovieFile)
-		files(movie, e.MovieFiles...)
+		files(movie, action, e.MovieFile)
+		files(movie, action, e.MovieFiles...)
 		if header.EventType == "Rename" {
-			files(movie, e.RenamedMovieFiles...)
+			files(movie, action, e.RenamedMovieFiles...)
 		}
 	}
 	if header.EventType != "Rename" && len(e.DeletedFiles) > 0 {
@@ -133,7 +148,7 @@ func (m *Mapper) Translate(payload []byte) (map[string][]string, error) {
 		if series != "" && movie != "" {
 			base = "" // Ambiguous parent: only absolute deleted paths are usable.
 		}
-		files(base, e.DeletedFiles...)
+		files(base, Forget, e.DeletedFiles...)
 	}
 	return result, nil
 }

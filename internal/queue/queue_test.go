@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/navaneeth-dev/tdarr-bridge/internal/events"
 )
 
 func openQueue(t *testing.T, dir string) *Queue {
@@ -27,9 +29,27 @@ func openQueue(t *testing.T, dir string) *Queue {
 	return q
 }
 
+func scans(batches map[string][]string) events.Changes {
+	changes := make(events.Changes)
+	for lib, paths := range batches {
+		changes[lib] = make(map[string]events.Action)
+		for _, path := range paths {
+			changes[lib][path] = events.Scan
+		}
+	}
+	return changes
+}
+
+func noCleanup(t *testing.T) func(context.Context, string) error {
+	return func(_ context.Context, path string) error {
+		t.Fatalf("unexpected removal of %s", path)
+		return nil
+	}
+}
+
 func enqueue(t *testing.T, q *Queue, batches map[string][]string) {
 	t.Helper()
-	if err := q.Enqueue(batches); err != nil {
+	if err := q.Enqueue(scans(batches)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -39,7 +59,7 @@ func drain(t *testing.T, q *Queue) map[string][]string {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	got := make(map[string][]string)
-	q.Run(ctx, func(_ context.Context, library string, paths []string) error {
+	q.Run(ctx, noCleanup(t), func(_ context.Context, library string, paths []string) error {
 		if len(paths) == 0 || len(paths) > batchSize {
 			t.Fatalf("invalid batch size: %d", len(paths))
 		}
@@ -81,7 +101,7 @@ func TestFailedEnqueueRollsBack(t *testing.T) {
 		}
 		q := openQueue(t, dir)
 		enqueue(t, q, map[string][]string{"a": {"/before"}})
-		if err := q.Enqueue(map[string][]string{"a": {"/partial", ""}}); err == nil {
+		if err := q.Enqueue(scans(map[string][]string{"a": {"/partial", ""}})); err == nil {
 			t.Fatal("accepted an empty path")
 		}
 		if got := drain(t, q); !reflect.DeepEqual(got, map[string][]string{"a": {"/before"}}) {
@@ -90,7 +110,7 @@ func TestFailedEnqueueRollsBack(t *testing.T) {
 		if err := q.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := q.Enqueue(map[string][]string{"a": {"/after"}}); err == nil {
+		if err := q.Enqueue(scans(map[string][]string{"a": {"/after"}})); err == nil {
 			t.Fatal("accepted work after close")
 		}
 	})
@@ -103,7 +123,7 @@ func TestEnqueueDuringDelivery(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		var calls [][]string
-		q.Run(ctx, func(_ context.Context, library string, paths []string) error {
+		q.Run(ctx, noCleanup(t), func(_ context.Context, library string, paths []string) error {
 			calls = append(calls, paths)
 			if len(calls) == 1 {
 				enqueue(t, q, map[string][]string{library: {"/one", "/three"}})
@@ -128,7 +148,7 @@ func TestConcurrentProducersAndBoundedBatches(t *testing.T) {
 			}
 			want = append(want, paths[1:]...)
 			wg.Go(func() {
-				if err := q.Enqueue(map[string][]string{"a": paths}); err != nil {
+				if err := q.Enqueue(scans(map[string][]string{"a": paths})); err != nil {
 					t.Error(err)
 				}
 			})
@@ -152,13 +172,13 @@ func TestContinuousInputCannotPostponeDelivery(t *testing.T) {
 		const count, interval = 20, 40 * time.Millisecond
 		for i := range count {
 			time.AfterFunc(time.Duration(i+1)*interval, func() {
-				if err := q.Enqueue(map[string][]string{"a": {fmt.Sprintf("/%d", i)}}); err != nil {
+				if err := q.Enqueue(scans(map[string][]string{"a": {fmt.Sprintf("/%d", i)}})); err != nil {
 					t.Error(err)
 				}
 			})
 		}
 		total := 0
-		q.Run(ctx, func(_ context.Context, _ string, paths []string) error {
+		q.Run(ctx, noCleanup(t), func(_ context.Context, _ string, paths []string) error {
 			if total == 0 && (len(paths) < 2 || time.Since(start) >= count*interval) {
 				t.Fatalf("first delivery: %d scans after %s", len(paths), time.Since(start))
 			}
@@ -179,7 +199,7 @@ func TestBackoffIsBoundedAndPerLibrary(t *testing.T) {
 		defer cancel()
 		var attempts []time.Time
 		var healthy []time.Time
-		q.Run(ctx, func(_ context.Context, library string, paths []string) error {
+		q.Run(ctx, noCleanup(t), func(_ context.Context, library string, paths []string) error {
 			if library == "online" {
 				healthy = append(healthy, time.Now())
 				return nil
@@ -187,7 +207,7 @@ func TestBackoffIsBoundedAndPerLibrary(t *testing.T) {
 			attempts = append(attempts, time.Now())
 			if len(attempts) == 4 {
 				time.AfterFunc(50*time.Millisecond, func() {
-					if err := q.Enqueue(map[string][]string{"offline": {"/new"}, "online": {"/ready"}}); err != nil {
+					if err := q.Enqueue(scans(map[string][]string{"offline": {"/new"}, "online": {"/ready"}})); err != nil {
 						t.Error(err)
 					}
 				})
@@ -226,7 +246,7 @@ func TestShutdownPreservesUnacknowledgedScans(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		called := false
-		q.Run(ctx, func(ctx context.Context, _ string, _ []string) error {
+		q.Run(ctx, noCleanup(t), func(ctx context.Context, _ string, _ []string) error {
 			called = true
 			<-ctx.Done()
 			return ctx.Err()

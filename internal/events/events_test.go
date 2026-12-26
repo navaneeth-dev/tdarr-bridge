@@ -46,66 +46,71 @@ func TestConnectFiles(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
-		want map[string][]string
+		want Changes
 	}{
 		{"episode import", `{
 			"eventType":"Download","isUpgrade":false,"series":{"path":"/incoming/shows/Example"},
 			"episodeFile":{"path":"/incoming/shows/Example/Part 1.mkv","relativePath":"Part 1.mkv",
 				"sourcePath":"/incoming/shows/not-imported.mkv"},"episodes":[{"episodeNumber":1}]}`,
-			map[string][]string{"tv": {"/media/shows/Example/Part 1.mkv"}}},
+			Changes{"tv": {"/media/shows/Example/Part 1.mkv": Scan}}},
 		{"Sonarr import complete", `{
 			"eventType":"Download","series":{"path":"/incoming/shows/Example"},
 			"sourcePath":"/incoming/shows/source","destinationPath":"/incoming/shows/Example/Season 1",
 			"episodeFiles":[{"relativePath":"Season 1/One.mkv"},{"relativePath":"Season 1/Two.mkv"},
 				{"path":"/alternate/Example/Season 1/One.mkv"},{"path":"/other/One.mkv"}]}`,
-			map[string][]string{"tv": {"/media/shows/Example/Season 1/One.mkv", "/media/shows/Example/Season 1/Two.mkv"}}},
+			Changes{"tv": {"/media/shows/Example/Season 1/One.mkv": Scan, "/media/shows/Example/Season 1/Two.mkv": Scan}}},
 		{"episode upgrade replaces multiple files", `{
 			"eventType":"Download","isUpgrade":true,"series":{"path":"/incoming/shows/Example"},
 			"episodeFile":{"relativePath":"Combined.mkv"},"deletedFiles":[
 				{"path":"/incoming/shows/Example/One.mkv","recycleBinPath":"/incoming/shows/trash/One.mkv"},
 				{"relativePath":"Two.mkv"},{"relativePath":"Combined.mkv"}]}`,
-			map[string][]string{"tv": {"/media/shows/Example/Combined.mkv", "/media/shows/Example/One.mkv", "/media/shows/Example/Two.mkv"}}},
+			Changes{"tv": {"/media/shows/Example/Combined.mkv": Scan, "/media/shows/Example/One.mkv": Forget, "/media/shows/Example/Two.mkv": Forget}}},
 		{"movie import", `{
 			"eventType":"Download","isUpgrade":false,"movie":{"folderPath":"/incoming/movies/Example"},
 			"movieFile":{"relativePath":"Film.mkv"}}`,
-			map[string][]string{"film": {"/media/movies/Example/Film.mkv"}}},
+			Changes{"film": {"/media/movies/Example/Film.mkv": Scan}}},
 		{"Radarr upgrade", `{
 			"eventType":"Download","isUpgrade":true,"movie":{"folderPath":"/incoming/movies/Example"},
 			"movieFile":{"path":"/incoming/movies/Example/New.mkv","sourcePath":"/incoming/movies/temp.mkv"},
 			"deletedFiles":[{"relativePath":"Old.mkv"}]}`,
-			map[string][]string{"film": {"/media/movies/Example/New.mkv", "/media/movies/Example/Old.mkv"}}},
+			Changes{"film": {"/media/movies/Example/New.mkv": Scan, "/media/movies/Example/Old.mkv": Forget}}},
 		{"movie path variant", `{
 			"eventType":"Upgrade","movie":{"path":"/incoming/movies/Example"},
 			"movieFiles":[{"relativePath":"New.mkv"},{"relativePath":"Extra.mkv"}],
 			"deletedFiles":[{"relativePath":"Old.mkv"}]}`,
-			map[string][]string{"film": {"/media/movies/Example/New.mkv", "/media/movies/Example/Extra.mkv", "/media/movies/Example/Old.mkv"}}},
+			Changes{"film": {"/media/movies/Example/New.mkv": Scan, "/media/movies/Example/Extra.mkv": Scan, "/media/movies/Example/Old.mkv": Forget}}},
 		{"episode file delete", `{
 			"eventType":"EpisodeFileDelete","deleteReason":"Upgrade",
 			"episodeFile":{"path":"/incoming/shows/kids/Example/Episode.mkv"}}`,
-			map[string][]string{"kids": {"/media/kids/Example/Episode.mkv"}}},
+			Changes{"kids": {"/media/kids/Example/Episode.mkv": Forget}}},
 		{"movie file delete", `{
 			"eventType":"MovieFileDelete","movie":{"folderPath":"/incoming/movies/Example"},
 			"movieFile":{"relativePath":"Movie.mkv"}}`,
-			map[string][]string{"film": {"/media/movies/Example/Movie.mkv"}}},
+			Changes{"film": {"/media/movies/Example/Movie.mkv": Forget}}},
 		{"series deletion with files", `{
 			"eventType":"SeriesDelete","series":{"path":"/incoming/shows/Example"},
 			"episodeFiles":[{"relativePath":"One.mkv"},{"relativePath":"Two.mkv"}],"deletedFiles":true}`,
-			map[string][]string{"tv": {"/media/shows/Example/One.mkv", "/media/shows/Example/Two.mkv"}}},
+			Changes{"tv": {"/media/shows/Example/One.mkv": Forget, "/media/shows/Example/Two.mkv": Forget}}},
 		{"movie deletion with file", `{
 			"eventType":"MovieDelete","movie":{"folderPath":"/incoming/movies/Example",
 				"filePath":"/incoming/movies/Example/Feature.mkv"},"deletedFiles":true}`,
-			map[string][]string{"film": {"/media/movies/Example/Feature.mkv"}}},
+			Changes{"film": {"/media/movies/Example/Feature.mkv": Forget}}},
 		{"renamed episodes across roots", `{
 			"eventType":"Rename","series":{"path":"/incoming/shows/kids/Example"},
 			"renamedEpisodeFiles":[{"path":"/incoming/shows/kids/Example/Episode.mkv",
 				"previousPath":"/incoming/shows/Example/Episode.mkv","previousRelativePath":"Episode.mkv"},
 				{"relativePath":"New.mkv","previousRelativePath":"Old.mkv"}]}`,
-			map[string][]string{"kids": {"/media/kids/Example/Episode.mkv", "/media/kids/Example/New.mkv", "/media/kids/Example/Old.mkv"},
-				"tv": {"/media/shows/Example/Episode.mkv"}}},
+			Changes{"kids": {"/media/kids/Example/Episode.mkv": Scan, "/media/kids/Example/New.mkv": Scan, "/media/kids/Example/Old.mkv": Forget},
+				"tv": {"/media/shows/Example/Episode.mkv": Forget}}},
 		{"renamed movie", `{
 			"eventType":"Rename","movie":{"folderPath":"/incoming/movies/Example"},
 			"renamedMovieFiles":[{"relativePath":"Feature.mkv","previousRelativePath":"Before.mkv"}]}`,
-			map[string][]string{"film": {"/media/movies/Example/Feature.mkv", "/media/movies/Example/Before.mkv"}}},
+			Changes{"film": {"/media/movies/Example/Feature.mkv": Scan, "/media/movies/Example/Before.mkv": Forget}}},
+		{"rename chain keeps each new path", `{
+			"eventType":"Rename","renamedEpisodeFiles":[
+				{"previousPath":"/incoming/shows/B.mkv","path":"/incoming/shows/C.mkv"},
+				{"previousPath":"/incoming/shows/A.mkv","path":"/incoming/shows/B.mkv"}]}`,
+			Changes{"tv": {"/media/shows/A.mkv": Forget, "/media/shows/B.mkv": Scan, "/media/shows/C.mkv": Scan}}},
 		{"only safe exact paths", `{
 			"eventType":"Download","series":{"path":"/incoming/shows/Example"},"episodeFiles":[
 				{"path":"/incoming/shows2/Other.mkv","relativePath":"Wrong.mkv"},
@@ -113,7 +118,7 @@ func TestConnectFiles(t *testing.T) {
 				{"relativePath":"/incoming/movies/Other.mkv"},{"relativePath":"..\\Other.mkv"},
 				{"path":"/incoming/shows/Bad\u0000.mkv"},{"path":"/incoming/shows/kids"},
 				{"path":"/incoming/shows//kids2/./One..mkv"}]}`,
-			map[string][]string{"tv": {"/media/shows/kids2/One..mkv"}}},
+			Changes{"tv": {"/media/shows/kids2/One..mkv": Scan}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := m.Translate([]byte(tc.body))
@@ -159,7 +164,7 @@ func TestPathLimits(t *testing.T) {
 		{"path":"/incoming/shows/Good.mkv"}
 	]}`
 	got, err := m.Translate([]byte(payload))
-	if err != nil || !reflect.DeepEqual(got, map[string][]string{"tv": {"/media/shows/Good.mkv"}}) {
+	if err != nil || !reflect.DeepEqual(got, Changes{"tv": {"/media/shows/Good.mkv": Scan}}) {
 		t.Fatalf("invalid paths interfered with valid scans: %v, %v", got, err)
 	}
 

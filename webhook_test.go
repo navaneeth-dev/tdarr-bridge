@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/navaneeth-dev/tdarr-bridge/internal/events"
 )
 
 func TestWebhookResponses(t *testing.T) {
@@ -29,7 +31,7 @@ func TestWebhookResponses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			handler := routes(mustConfig(t), func(map[string][]string) error {
+			handler := routes(mustConfig(t), func(events.Changes) error {
 				calls++
 				return errors.New("storage full")
 			})

@@ -1,0 +1,23 @@
+{
+  "branches": ["main"],
+  "tagFormat": "v${version}",
+  "plugins": [
+    "@semantic-release/commit-analyzer",
+    "@semantic-release/release-notes-generator",
+    [
+      "@semantic-release/github",
+      {
+        "assets": [
+          "dist/tdarr-bridge-linux-amd64",
+          "dist/tdarr-bridge-linux-arm64",
+          "dist/SHA256SUMS"
+        ],
+        "successComment": false,
+        "releasedLabels": false,
+        "failComment": false,
+        "failTitle": false,
+        "labels": false
+      }
+    ]
+  ]
+}

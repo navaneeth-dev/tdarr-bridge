@@ -1,0 +1,29 @@
+[tools]
+go = "1.27.0"
+node = "26.15.0"
+"npm:semantic-release" = "26.0.2"
+
+[tasks.check]
+description = "Check Go formatting, vet packages and run tests with the race detector"
+run = '''
+set -eu
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+  printf 'Run gofmt on:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+go vet ./...
+go test -race ./...
+'''
+
+[tasks.build]
+description = "Build static Linux binaries and their SHA-256 checksums in dist"
+run = '''
+set -eu
+mkdir -p dist
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "dist/tdarr-bridge-linux-$arch" .
+done
+cd dist
+sha256sum tdarr-bridge-linux-amd64 tdarr-bridge-linux-arm64 > SHA256SUMS
+'''

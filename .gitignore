@@ -1,0 +1,5 @@
+/dist/
+/tdarr-bridge
+/tdarr-bridge.exe
+/tdarr-bridge-linux-*
+*.test
